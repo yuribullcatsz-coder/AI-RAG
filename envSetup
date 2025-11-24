@@ -1,0 +1,140 @@
+#!/bin/bash
+
+set -e  # Exit on any error
+
+echo "🚀 Starting CPU-only Local RAG Setup (No GPU Required)..."
+
+# === 1. Install system dependencies ===
+echo "📦 Installing system packages..."
+sudo apt update
+sudo apt install -y python3 python3-pip python3-venv git curl
+
+# === 2. Install Ollama (CPU-friendly, no GPU needed) ===
+if ! command -v ollama &> /dev/null; then
+    echo "🦙 Installing Ollama..."
+    curl -fsSL https://ollama.com/install.sh | sh
+else
+    echo "✅ Ollama already installed."
+fi
+
+# Ensure Ollama service is running
+sudo systemctl enable ollama
+sudo systemctl start ollama
+
+# Pull Phi-3 Mini (small, fast, great for CPU, ~2.3 GB)
+echo "📥 Pulling Phi-3 Mini (optimized for CPU)..."
+ollama pull phi3:mini
+
+# === 3. Create project directory ===
+PROJECT_DIR="$HOME/cpu_rag"
+mkdir -p "$PROJECT_DIR/kb"
+
+# Add sample knowledge
+cat > "$PROJECT_DIR/kb/facts.txt" <<EOF
+The capital of France is Paris.
+Photosynthesis converts sunlight into chemical energy in plants.
+The boiling point of water is 100°C at standard atmospheric pressure.
+Python's philosophy emphasizes code readability and simplicity.
+Yuri is your technician and he is very nice.
+EOF
+
+# === 4. Set up Python virtual environment (CPU-only) ===
+echo "🐍 Creating CPU-optimized Python environment..."
+cd "$PROJECT_DIR"
+python3 -m venv venv
+source venv/bin/activate
+
+pip install --upgrade pip
+
+# Install CPU-only PyTorch (CRITICAL: avoids CUDA bloat)
+echo "Installing CPU-only PyTorch..."
+pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
+
+# Install RAG stack (lightweight)
+echo "Installing RAG dependencies..."
+pip install \
+    "numpy<2" \
+    "scipy<1.14" \
+    sentence-transformers \
+    faiss-cpu \
+    langchain \
+    langchain-community \
+    langchain-ollama \
+    nltk
+
+# Download NLTK data quietly
+python3 -c "import nltk; nltk.download('punkt', quiet=True)"
+
+# === 5. Create rag_cli.py (CPU-optimized) ===
+cat > "$PROJECT_DIR/rag_cli.py" <<'EOF'
+#!/usr/bin/env python3
+import os
+import warnings
+from pathlib import Path
+from langchain_community.document_loaders import TextLoader
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_community.vectorstores import FAISS
+from langchain_community.embeddings import HuggingFaceEmbeddings
+from langchain_ollama import OllamaLLM
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnablePassthrough
+from langchain_core.output_parsers import StrOutputParser
+
+warnings.filterwarnings("ignore", category=UserWarning, module="transformers")
+
+KB_DIR = "./kb"
+if not os.path.exists(KB_DIR):
+    raise RuntimeError(f"📁 Knowledge base directory '{KB_DIR}' not found!")
+
+# Load ONLY .txt files with TextLoader (no unstructured needed)
+docs = []
+kb_path = Path(KB_DIR)
+for txt_file in kb_path.glob("**/*.txt"):
+    try:
+        loader = TextLoader(str(txt_file), encoding="utf-8")
+        docs.extend(loader.load())
+    except Exception as e:
+        print(f"⚠️ Skipping {txt_file}: {e}")
+
+if not docs:
+    raise RuntimeError(f"📭 No valid .txt files loaded from {KB_DIR}. Ensure files are UTF-8 encoded.")
+
+print(f"📄 Loaded {len(docs)} document chunk(s).")
+
+print("✂️ Splitting text...")
+text_splitter = RecursiveCharacterTextSplitter(chunk_size=400, chunk_overlap=40)
+splits = text_splitter.split_documents(docs)
+
+print("🧠 Embedding with all-MiniLM-L6-v2 (CPU)...")
+embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
+vectorstore = FAISS.from_documents(splits, embeddings)
+retriever = vectorstore.as_retriever(search_kwargs={"k": 2})
+
+print("💬 Initializing Phi-3 Mini (CPU) via Ollama...")
+llm = OllamaLLM(model="phi3:mini", temperature=0.1, num_ctx=2048)
+
+prompt = ChatPromptTemplate.from_template(
+    "Answer using only the context below. Be clear and concise.\n\n"
+    "Context:\n{context}\n\n"
+    "Question: {question}\n\n"
+    "Answer:"
+)
+
+chain = (
+    {"context": retriever, "question": RunnablePassthrough()}
+    | prompt
+    | llm
+    | StrOutputParser()
+)
+
+print("\n✅ CPU RAG CLI ready! Ask questions (type 'quit' to exit).\n")
+while True:
+    try:
+        question = input("Q: ").strip()
+        if not question or question.lower() in {"quit", "exit", "q"}:
+            break
+        answer = chain.invoke(question)
+        print(f"A: {answer}\n")
+    except KeyboardInterrupt:
+        break
+print("👋 Goodbye!")
